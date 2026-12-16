@@ -220,7 +220,10 @@ Notes:
 
 - `bones` matches complex bones by name or by built-in aliases.
 - `head` uses material names, connected components, and spatial rules to infer parts such as `head_core`, `hair_*`, `eye_*`, `brow_*`, `mouth`, `nose`, and `ear_*`.
-- Non-head complex bones use connected components to create multiple editable cubes when possible.
+- Non-head complex bones use connected components to create multiple editable cubes when possible. Large generic hair components can also use spatial splitting, based on the full model dimensions.
+- Connected components join duplicated export vertices along shared geometric edges within a material. Separate parts that only touch at a point remain independent.
+- Hybrid spatial splits fit cubes to the source triangles inside each region. Triangles crossing a boundary contribute to every region they intersect, so subpart face counts can add up to more than `source_faces`.
+- When spatial splits exceed the cube budget, the converter compares all usable axes and keeps the partition with the smallest combined bbox volume (or area for planar parts).
 - VRM 1.0 heads can be detected through `extensions.VRMC_vrm.humanoid.humanBones.head.node` even if the node name does not contain `head`.
 
 ### Small Part Cleanup

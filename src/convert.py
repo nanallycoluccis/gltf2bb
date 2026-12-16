@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import struct
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -39,6 +40,8 @@ from .conversion.geometry import (
     box_volume,
     box_volume_from_dimensions,
     clamp_point_to_bbox,
+    clip_polygon_to_axis,
+    clip_polygon_to_bbox,
     combined_bbox,
     compute_scale_and_offset,
     compute_world_matrices,
@@ -85,6 +88,7 @@ from .conversion.types import (
 
 SUPPORTED_CONVERT_MODES = {"cuboid", "hybrid"}
 HYBRID_SPECIAL_CUBE_BONES = ("head", "hair", "skirt", "coat", "accessory")
+GENERIC_HAIR_SPATIAL_SPLIT_LONG_DIM_RATIO = 0.14
 AUTO_SPATIAL_SPLIT_MIN_FACES = 48
 AUTO_SPATIAL_SPLIT_VOLUME_RATIO = 0.004
 AUTO_SPATIAL_SPLIT_LONG_DIM_RATIO = 0.30
@@ -894,6 +898,11 @@ def apply_complex_split(
 
     reports: list[ComplexSplitBoneReport] = []
     protection_actions: list[FaceFeatureProtectionAction] = []
+    source_min, source_max = faces_bbox(split_faces)
+    source_bounds = BBoxAccumulator(min_xyz=source_min, max_xyz=source_max)
+    model_min, model_max = combined_bbox([*accumulators.values(), source_bounds])
+    model_height = max(model_max[1] - model_min[1], EPSILON)
+    model_volume = bbox_volume(model_min, model_max)
     for owner_bone, faces in sorted(faces_by_bone.items()):
         if is_head_complex_split_bone(owner_bone, faces[0].bone_name, config, vrm_humanoid_nodes):
             report, actions = apply_head_complex_split(
@@ -907,7 +916,10 @@ def apply_complex_split(
             reports.append(report)
             protection_actions.extend(actions)
         else:
-            reports.append(apply_generic_complex_split(owner_bone, faces, accumulators, config))
+            reports.append(apply_generic_complex_split(
+                owner_bone, faces, accumulators, config,
+                model_height=model_height, model_volume=model_volume,
+            ))
     return reports, protection_actions
 
 
@@ -1168,6 +1180,9 @@ def apply_generic_complex_split(
     faces: list[SplitFace],
     accumulators: dict[PartKey, BBoxAccumulator],
     config: ComplexSplitConfig,
+    *,
+    model_height: float | None = None,
+    model_volume: float | None = None,
 ) -> ComplexSplitBoneReport:
     owner_bbox = faces_bbox(faces)
     if config.connected_components.enabled:
@@ -1213,17 +1228,24 @@ def apply_generic_complex_split(
         requested_split_parts: list[AutoSpatialPart] = []
         capped_to_budget = False
         budget_limit = AUTO_SPATIAL_SPLIT_OWNER_BUDGET_MULTIPLIER
+        large_hair = (
+            matches_complex_alias(bone_name, "hair")
+            and model_height is not None and model_volume is not None
+            and should_large_generic_hair_spatial_split(component_accumulator, model_height, model_volume)
+        )
         if (
-            should_generic_complex_auto_spatial_split(bone_name)
-            and len(component_faces) >= AUTO_SPATIAL_SPLIT_MIN_FACES
-            and should_auto_spatial_split(component_accumulator, owner_height, owner_volume)
+            len(component_faces) >= AUTO_SPATIAL_SPLIT_MIN_FACES
+            and (large_hair or (
+                should_generic_complex_auto_spatial_split(bone_name)
+                and should_auto_spatial_split(component_accumulator, owner_height, owner_volume)
+            ))
         ):
             requested_split_parts = generic_complex_auto_spatial_split_faces(
                 part_name,
                 component_faces,
                 component_accumulator,
-                owner_height,
-                generic_complex_auto_spatial_axis_limit(bone_name),
+                model_height if large_hair else owner_height,
+                AUTO_SPATIAL_SPLIT_MAX_AXES if large_hair else generic_complex_auto_spatial_axis_limit(bone_name),
             )
             split_parts, capped_to_budget = cap_auto_spatial_parts(requested_split_parts, budget_limit)
         if len(split_parts) >= 2:
@@ -1251,6 +1273,21 @@ def apply_generic_complex_split(
         subparts=subparts,
         merged_tiny_components=merged_tiny_components,
         deleted_tiny_components=deleted_tiny_components,
+    )
+
+
+def should_large_generic_hair_spatial_split(
+    accumulator: BBoxAccumulator, model_height: float, model_volume: float,
+) -> bool:
+    if should_auto_spatial_split(accumulator, model_height, model_volume):
+        return True
+    if accumulator.min_xyz is None or accumulator.max_xyz is None or model_height <= EPSILON or model_volume <= EPSILON:
+        return False
+    dimensions = sorted(bbox_dimensions(accumulator.min_xyz, accumulator.max_xyz), reverse=True)
+    return (
+        bbox_volume(accumulator.min_xyz, accumulator.max_xyz) / model_volume >= AUTO_SPATIAL_SPLIT_VOLUME_RATIO
+        and dimensions[0] / model_height >= GENERIC_HAIR_SPATIAL_SPLIT_LONG_DIM_RATIO
+        and dimensions[1] / model_height >= AUTO_SPATIAL_SPLIT_VOLUME_SECOND_DIM_RATIO
     )
 
 
@@ -1701,31 +1738,39 @@ def split_auto_spatial_parts(
     result: list[AutoSpatialPart] = []
     for part in parts:
         axis_min = part.min_xyz[axis]
-        axis_max = part.max_xyz[axis]
-        axis_size = axis_max - axis_min
-        if len(part.faces) < 2 or axis_size <= EPSILON:
+        axis_size = part.max_xyz[axis] - axis_min
+        if not part.faces or axis_size <= EPSILON or segment_count < 2:
             result.append(part)
             continue
 
         buckets: list[list[SplitFace]] = [[] for _ in range(segment_count)]
+        bounds = [BBoxAccumulator() for _ in range(segment_count)]
         for face in part.faces:
-            centroid_value = points_centroid(face.points)[axis]
-            ratio = (centroid_value - axis_min) / axis_size
-            bucket_index = min(max(int(ratio * segment_count), 0), segment_count - 1)
-            buckets[bucket_index].append(face)
-
-        split_parts: list[AutoSpatialPart] = []
-        for index, bucket in enumerate(buckets):
-            if not bucket:
+            polygon = clip_polygon_to_bbox(face.points, part.min_xyz, part.max_xyz)
+            if not polygon:
                 continue
-            child_min = part.min_xyz.copy()
-            child_max = part.max_xyz.copy()
-            child_min[axis] = axis_min + axis_size * index / segment_count
-            child_max[axis] = axis_min + axis_size * (index + 1) / segment_count
-            split_parts.append(AutoSpatialPart(f"{part.name}_{index + 1}", bucket, child_min, child_max))
+            low = min(point[axis] for point in polygon)
+            high = max(point[axis] for point in polygon)
+            first = min(max(int((low - axis_min) / axis_size * segment_count), 0), segment_count - 1)
+            last = min(max(math.ceil((high - axis_min) / axis_size * segment_count) - 1, first), segment_count - 1)
+            for index in range(first, last + 1):
+                bucket_min = axis_min + axis_size * index / segment_count
+                bucket_max = axis_min + axis_size * (index + 1) / segment_count
+                clipped = clip_polygon_to_axis(polygon, axis, bucket_min, True)
+                clipped = clip_polygon_to_axis(clipped, axis, bucket_max, False)
+                if not clipped:
+                    continue
+                buckets[index].append(face)
+                for point in clipped:
+                    bounds[index].add_point(point)
+
+        split_parts = [
+            AutoSpatialPart(f"{part.name}_{index + 1}", bucket, bounds[index].min_xyz, bounds[index].max_xyz)
+            for index, bucket in enumerate(buckets)
+            if bucket
+        ]
         result.extend(split_parts or [part])
     return result
-
 
 
 def cap_auto_spatial_parts(
@@ -1735,27 +1780,47 @@ def cap_auto_spatial_parts(
     if budget_limit <= 0 or len(parts) <= budget_limit:
         return parts, False
 
-    all_faces = [face for part in parts for face in part.faces]
-    if len(all_faces) < 2:
+    # A crossing triangle occurs in several cells. Retain each source face once
+    # when evaluating a new partition, including distinct coincident triangles.
+    all_faces = list({id(face): face for part in parts for face in part.faces}.values())
+    if not all_faces:
         return parts[:budget_limit], True
 
     min_xyz, max_xyz = faces_bbox(all_faces)
     dimensions = bbox_dimensions(min_xyz, max_xyz)
-    axis = max(range(3), key=lambda index: dimensions[index])
     base_name = parts[0].name.rsplit("_", 1)[0] if parts else "part"
-    capped = split_auto_spatial_parts(
-        [AutoSpatialPart(f"{base_name}_budget", all_faces, min_xyz, max_xyz)],
-        axis,
-        budget_limit,
-    )
-    return [part for part in capped if part.faces] or parts[:budget_limit], True
+    candidates: list[list[AutoSpatialPart]] = []
+    for axis in sorted(range(3), key=lambda index: dimensions[index], reverse=True):
+        if dimensions[axis] <= EPSILON:
+            continue
+        candidate = split_auto_spatial_parts(
+            [AutoSpatialPart(f"{base_name}_budget", all_faces, min_xyz, max_xyz)], axis, budget_limit,
+        )
+        if candidate:
+            candidates.append(candidate)
+    if not candidates:
+        return [AutoSpatialPart(f"{base_name}_budget", all_faces, min_xyz, max_xyz)], True
+
+    # Use a scale-relative floor so planar sheets are compared by occupied area.
+    floor = max(max(dimensions) * 1e-6, EPSILON)
+
+    def cost(candidate: list[AutoSpatialPart]) -> tuple[float, float]:
+        volumes = [
+            math.prod(max(dimension, floor) for dimension in bbox_dimensions(part.min_xyz, part.max_xyz))
+            for part in candidate
+        ]
+        return sum(volumes), max(volumes)
+
+    return min(candidates, key=cost), True
+
 
 def accumulator_from_auto_spatial_part(part: AutoSpatialPart) -> BBoxAccumulator:
     accumulator = BBoxAccumulator(min_xyz=part.min_xyz.copy(), max_xyz=part.max_xyz.copy(), faces=len(part.faces))
-    for face in part.faces:
+    for face_index, face in enumerate(part.faces):
         accumulator.vertices.update(face.vertex_keys)
-        for point, vertex_key in zip(face.points, face.vertex_keys, strict=False):
-            accumulator.points_by_vertex.setdefault(vertex_key, clamp_point_to_bbox(point, part.min_xyz, part.max_xyz))
+        polygon = clip_polygon_to_bbox(face.points, part.min_xyz, part.max_xyz)
+        for point_index, point in enumerate(polygon):
+            accumulator.points_by_vertex[(f"spatial_face_{face_index}", point_index)] = point.copy()
     return accumulator
 
 
@@ -1812,7 +1877,7 @@ def classify_generic_hair_component(
 ) -> str:
     material_names = [face.material_name for face in faces if face.material_name]
     if material_names:
-        material_region = classify_hair_material_region(max(set(material_names), key=material_names.count))
+        material_region = classify_hair_material_region(Counter(material_names).most_common(1)[0][0])
         if material_region is not None:
             return material_region
     bone_region = classify_hair_material_region(bone_name)
@@ -1826,7 +1891,7 @@ def classify_generic_material(faces: list[SplitFace]) -> str | None:
     names = [face.material_name for face in faces if face.material_name]
     if not names:
         return None
-    material_name = max(set(names), key=names.count)
+    material_name = Counter(names).most_common(1)[0][0]
     haystack = material_name.casefold()
     for part_name, patterns in HEAD_MATERIAL_PATTERNS.items():
         if any(pattern.casefold() in haystack for pattern in patterns):
@@ -1935,6 +2000,7 @@ def connected_face_components(faces: list[SplitFace]) -> list[list[int]]:
             parent[right_root] = left_root
 
     first_face_by_vertex: dict[tuple[str, int], int] = {}
+    first_face_by_edge: dict[tuple[str | None, tuple[tuple[float, float, float], ...]], int] = {}
     for face_index, face in enumerate(faces):
         for vertex_key in face.vertex_keys:
             other = first_face_by_vertex.get(vertex_key)
@@ -1942,6 +2008,17 @@ def connected_face_components(faces: list[SplitFace]) -> list[list[int]]:
                 first_face_by_vertex[vertex_key] = face_index
             else:
                 union(other, face_index)
+
+        # Exporters duplicate vertices at UV, normal and primitive seams. Join
+        # coincident edges within a material, preserving touching accessories.
+        point_keys = [rounded_point_key(point) for point in face.points]
+        for index, point_key in enumerate(point_keys):
+            next_key = point_keys[(index + 1) % len(point_keys)]
+            if point_key == next_key:
+                continue
+            edge_key = (face.material_name, tuple(sorted((point_key, next_key))))
+            other = first_face_by_edge.setdefault(edge_key, face_index)
+            union(other, face_index)
 
     components: dict[int, list[int]] = {}
     for face_index in range(len(faces)):

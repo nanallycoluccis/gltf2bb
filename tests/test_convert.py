@@ -506,8 +506,8 @@ class ConvertModelTest(unittest.TestCase):
             data = json.loads(output_path.read_text(encoding="utf-8"))
 
         elements = {element["name"]: element for element in data["elements"]}
-        upper_hair = [element for name, element in elements.items() if name.startswith("hair_front") and "upper" in name]
-        self.assertTrue(upper_hair)
+        front_hair = [element for name, element in elements.items() if name.startswith("hair_front")]
+        self.assertTrue(front_hair)
 
         face_features = [
             element
@@ -522,7 +522,8 @@ class ConvertModelTest(unittest.TestCase):
             element["to"][1]
             for element in face_features
         )
-        self.assertLess(min(element["from"][1] for element in upper_hair), feature_max_y)
+        self.assertTrue(all(element["from"][2] == element["to"][2] for element in front_hair))
+        self.assertLess(min(element["from"][1] for element in front_hair), feature_max_y)
 
     def test_explicit_eye_bone_suppresses_duplicate_head_face_features(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

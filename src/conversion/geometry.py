@@ -57,6 +57,44 @@ def clamp_point_to_bbox(point: list[float], min_xyz: list[float], max_xyz: list[
     return [min(max(point[index], min_xyz[index]), max_xyz[index]) for index in range(3)]
 
 
+def clip_polygon_to_axis(
+    points: list[list[float]], axis: int, bound: float, keep_above: bool,
+) -> list[list[float]]:
+    """Intersect a convex polygon with one axis-aligned half space."""
+    if not points:
+        return []
+    if all((point[axis] >= bound if keep_above else point[axis] <= bound) for point in points):
+        return points
+    if all((point[axis] < bound if keep_above else point[axis] > bound) for point in points):
+        return []
+
+    result: list[list[float]] = []
+    previous = points[-1]
+    previous_inside = previous[axis] >= bound if keep_above else previous[axis] <= bound
+    for point in points:
+        inside = point[axis] >= bound if keep_above else point[axis] <= bound
+        if inside != previous_inside:
+            ratio = (bound - previous[axis]) / (point[axis] - previous[axis])
+            intersection = [previous[i] + ratio * (point[i] - previous[i]) for i in range(3)]
+            intersection[axis] = bound
+            result.append(intersection)
+        if inside:
+            result.append(point)
+        previous, previous_inside = point, inside
+    return result
+
+
+def clip_polygon_to_bbox(
+    points: list[list[float]], min_xyz: list[float], max_xyz: list[float],
+) -> list[list[float]]:
+    for axis in range(3):
+        points = clip_polygon_to_axis(points, axis, min_xyz[axis], True)
+        points = clip_polygon_to_axis(points, axis, max_xyz[axis], False)
+        if not points:
+            break
+    return points
+
+
 def bbox_dimensions(min_xyz: list[float], max_xyz: list[float]) -> list[float]:
     return [max_xyz[index] - min_xyz[index] for index in range(3)]
 
